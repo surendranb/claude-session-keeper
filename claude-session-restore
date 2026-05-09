@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""claude-session-restore — re-open saved sessions in new Terminal/iTerm tabs.
+
+Usage:
+  claude-session-restore                        # all sessions in latest.jsonl
+  claude-session-restore 1 3 5                  # rows by 1-based index
+  claude-session-restore 5779 6014              # session-id prefixes
+  claude-session-restore -i                     # interactive picker
+  claude-session-restore -w                     # one window per session
+  claude-session-restore -n                     # dry-run, prints commands
+  claude-session-restore -f path/to/snap.jsonl  # use a different snapshot
+"""
+from __future__ import annotations
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".claude" / "saved-sessions"
+
+ITERM_TAB = """\
+on run argv
+  set theCwd to item 1 of argv
+  set theSid to item 2 of argv
+  set cmd to "cd " & quoted form of theCwd & " && claude --resume " & theSid
+  tell application "iTerm"
+    activate
+    if (count of windows) is 0 then
+      create window with default profile
+    end if
+    tell current window
+      create tab with default profile
+      tell current session to write text cmd
+    end tell
+  end tell
+end run
+"""
+
+ITERM_WIN = """\
+on run argv
+  set theCwd to item 1 of argv
+  set theSid to item 2 of argv
+  set cmd to "cd " & quoted form of theCwd & " && claude --resume " & theSid
+  tell application "iTerm"
+    activate
+    set w to (create window with default profile)
+    tell current session of w to write text cmd
+  end tell
+end run
+"""
+
+TERM_TAB = """\
+on run argv
+  set theCwd to item 1 of argv
+  set theSid to item 2 of argv
+  set cmd to "cd " & quoted form of theCwd & " && claude --resume " & theSid
+  tell application "Terminal" to activate
+  delay 0.15
+  try
+    tell application "System Events" to keystroke "t" using command down
+    delay 0.35
+  end try
+  tell application "Terminal"
+    if (count of windows) is 0 then
+      do script cmd
+    else
+      do script cmd in selected tab of front window
+    end if
+  end tell
+end run
+"""
+
+TERM_WIN = """\
+on run argv
+  set theCwd to item 1 of argv
+  set theSid to item 2 of argv
+  set cmd to "cd " & quoted form of theCwd & " && claude --resume " & theSid
+  tell application "Terminal"
+    activate
+    do script cmd
+  end tell
+end run
+"""
+
+
+def load_records(path: Path) -> list[dict]:
+    if not path.exists():
+        sys.exit(f"snapshot not found: {path}\nRun claude-session-save first.")
+    out = []
+    with path.open(encoding="utf-8") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            try:
+                out.append(json.loads(ln))
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def filter_records(records: list[dict], picks: list[str]) -> list[dict]:
+    chosen, seen = [], set()
+    for p in picks:
+        match = None
+        if p.isdigit():
+            i = int(p) - 1
+            if 0 <= i < len(records):
+                match = records[i]
+        if match is None:
+            for r in records:
+                if r.get("session_id", "").startswith(p):
+                    match = r
+                    break
+        if match is None:
+            print(f"  ⚠ no match for {p!r}", file=sys.stderr)
+            continue
+        key = (match["cwd"], match["session_id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        chosen.append(match)
+    return chosen
+
+
+def interactive_pick(records: list[dict]) -> list[dict]:
+    if not records:
+        return []
+    print(f"{len(records)} session(s) — enter indices (e.g. '1 3 5'),")
+    print("'all' for everything, or empty to cancel.\n")
+    for i, r in enumerate(records, 1):
+        title = (r.get("title") or "(no prompt yet)")[:90]
+        bits  = [f"{r.get('turns',0)} turns"]
+        if r.get("git_branch"): bits.append(r["git_branch"])
+        print(f"  [{i:>2}] {r['cwd']}  ({'  •  '.join(bits)})")
+        print(f"        {title}")
+    print()
+    sel = input("> ").strip()
+    if not sel:
+        return []
+    if sel.lower() == "all":
+        return records
+    return filter_records(records, sel.split())
+
+
+def pick_terminal() -> str:
+    tp = os.environ.get("TERM_PROGRAM")
+    if tp in {"iTerm.app", "Apple_Terminal"}:
+        return tp
+    return "iTerm.app" if Path("/Applications/iTerm.app").is_dir() else "Apple_Terminal"
+
+
+def open_session(script: str, cwd: str, sid: str) -> None:
+    subprocess.run(["osascript", "-", cwd, sid], input=script, text=True, check=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Restore saved Claude Code sessions.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__)
+    ap.add_argument("picks", nargs="*",
+                    help="indices (1-based) or session-id prefixes; default = all")
+    ap.add_argument("-f", "--file", default=str(STATE_DIR / "latest.jsonl"),
+                    help="snapshot file (default: latest.jsonl)")
+    ap.add_argument("-w", "--windows",     action="store_true", help="open as new windows, not tabs")
+    ap.add_argument("-i", "--interactive", action="store_true", help="prompt to pick sessions")
+    ap.add_argument("-n", "--dry-run",     action="store_true", help="print commands, don't open")
+    args = ap.parse_args()
+
+    records = load_records(Path(args.file))
+    if args.interactive:
+        records = interactive_pick(records)
+    elif args.picks:
+        records = filter_records(records, args.picks)
+
+    if not records:
+        print("nothing to restore.")
+        return 0
+
+    term = pick_terminal()
+    if term == "iTerm.app":
+        tpl = ITERM_WIN if args.windows else ITERM_TAB
+    else:
+        tpl = TERM_WIN if args.windows else TERM_TAB
+
+    for r in records:
+        cwd, sid = r["cwd"], r["session_id"]
+        if args.dry_run:
+            print(f"would open: cd {shlex.quote(cwd)} && claude --resume {sid}")
+        else:
+            print(f"→ {cwd}  ({sid[:8]}…)")
+            open_session(tpl, cwd, sid)
+            time.sleep(0.5)
+
+    print()
+    verb = "would open" if args.dry_run else "opened"
+    mode = "window" if args.windows else "tab"
+    print(f"{verb} {len(records)} {mode}{'s' if len(records) != 1 else ''} in {term}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
